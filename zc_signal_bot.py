@@ -114,6 +114,12 @@ def calc_contracts(sl_distance_cents: float) -> tuple[int, float]:
 
 
 def run_once():
+    def run_once():
+    send_telegram("✅ Test kết nối Telegram thành công!")  # <-- THÊM DÒNG NÀY ĐỂ TEST
+    now_ct = datetime.now(CT_TZ)
+    if not is_zc_market_open(now_ct):
+        print(f"[{now_ct.strftime('%Y-%m-%d %H:%M %Z')}] Đang trong giờ nghỉ phiên. Bỏ qua.")
+        return
     now_ct = datetime.now(CT_TZ)
     if not is_zc_market_open(now_ct):
         print(f"[{now_ct.strftime('%Y-%m-%d %H:%M %Z')}] Đang trong giờ nghỉ phiên. Bỏ qua.")
