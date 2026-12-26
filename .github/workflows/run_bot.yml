@@ -2,12 +2,17 @@ name: ZC Telegram Signal Bot
 
 on:
   schedule:
-    # Tự động chạy vào phút thứ 5 của mỗi giờ (tránh chậm trễ dữ liệu đóng nến)
+    # Tự động chạy vào phút thứ 5 của mỗi giờ
     - cron: '5 * * * *'
-  workflow_dispatch: # Cho phép bấm chạy thủ công để test
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: 'Bật chế độ Test gửi tin nhắn Telegram'
+        type: boolean
+        default: false
 
 permissions:
-  contents: write # Cấp quyền tự lưu file zc_bot_state.json
+  contents: write
 
 jobs:
   run-bot:
@@ -28,6 +33,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
         run: python zc_signal_bot.py
 
       - name: Commit updated state
