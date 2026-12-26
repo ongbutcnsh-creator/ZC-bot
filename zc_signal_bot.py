@@ -30,15 +30,16 @@ CT_TZ = ZoneInfo("America/Chicago")
 
 
 def is_zc_market_open(dt: datetime) -> bool:
+    """Kiểm tra thời điểm dt (theo giờ CT) có nằm trong phiên giao dịch ZC không."""
     dt_ct = dt.astimezone(CT_TZ)
-    wd = dt_ct.weekday()
+    wd = dt_ct.weekday()  # 0=Thứ 2, ..., 4=Thứ 6, 5=Thứ 7, 6=Chủ nhật
     t = dt_ct.time()
 
-    if wd == 5:  # Thứ 7 nghỉ
+    if wd == 5:  # Thứ 7 nghỉ cả ngày
         return False
-    if wd == 6:  # Chủ nhật mở từ 19:00 CT
+    if wd == 6:  # Chủ nhật mở phiên đêm từ 19:00 CT
         return t >= dtime(19, 0)
-    if wd == 4:  # Thứ 6 đóng lúc 13:20 CT
+    if wd == 4:  # Thứ 6 đóng cửa lúc 13:20 CT
         return (t < dtime(7, 45)) or (dtime(8, 30) <= t < dtime(13, 20))
     return (
         (t < dtime(7, 45))
@@ -114,8 +115,12 @@ def calc_contracts(sl_distance_cents: float) -> tuple[int, float]:
 
 
 def run_once():
-    def run_once():
-    send_telegram("✅ Test kết nối Telegram thành công!")  # <-- THÊM DÒNG NÀY ĐỂ TEST
+    # Chế độ Test gửi tin nhắn Telegram (chạy được cả khi thị trường đóng cửa)
+    if os.environ.get("TEST_MODE", "false").lower() == "true":
+        send_telegram("✅ <b>Test Mode:</b> Bot ZC (1H) kết nối Telegram thành công!")
+        print("Đã gửi tin nhắn Test Mode.")
+        return
+
     now_ct = datetime.now(CT_TZ)
     if not is_zc_market_open(now_ct):
         print(f"[{now_ct.strftime('%Y-%m-%d %H:%M %Z')}] Đang trong giờ nghỉ phiên. Bỏ qua.")
