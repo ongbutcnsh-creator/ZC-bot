@@ -1,6 +1,7 @@
 import json
 import os
 import requests
+import numpy as np
 import pandas as pd
 import yfinance as yf
 from datetime import datetime, time as dtime
@@ -12,17 +13,22 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 SYMBOL = "ZC=F"
 INTERVAL = "1h"
-DONCHIAN_PERIOD = 20
-ATR_PERIOD = 14
 
+# Tham số chiến lược Trend Pullback
+EMA_PERIOD = 200
+BB_PERIOD = 20
+BB_STD = 2.0
+RSI_PERIOD = 14
+RSI_LONG_MAX = 45.0      # Long khi RSI(14) < 45
+RSI_SHORT_MIN = 55.0     # Short khi RSI(14) > 55
+ATR_PERIOD = 14
+SL_MULT = 2.5            # Stop Loss = 2.5 x ATR(14)
+
+# Quản lý vốn
 ACCOUNT_CAPITAL = 50000  # Vốn $50,000
 RISK_PCT = 0.01          # Rủi ro 1% = $500 / lệnh
 POINT_VALUE = 50.0       # 1 cent = $50 (0.25 cent = $12.50)
 TICK_SIZE = 0.25
-
-SL_MULT = 2.0            # Stop Loss = 2 x ATR
-TP_MULT = 3.0            # Take Profit = 3 x ATR
-BE_MULT = 1.0            # Breakeven kích hoạt ở 1 x ATR
 
 STATE_FILE = "zc_bot_state.json"
 CT_TZ = ZoneInfo("America/Chicago")
@@ -75,7 +81,8 @@ def save_state(state: dict):
 
 
 def fetch_data() -> pd.DataFrame:
-    df = yf.download(SYMBOL, period="1mo", interval=INTERVAL, progress=False)
+    """Lấy dữ liệu 3 tháng (đủ nến cho EMA200 ổn định), lọc phiên CBOT và tính chỉ báo."""
+    df = yf.download(SYMBOL, period="3mo", interval=INTERVAL, progress=False)
     if df.empty:
         return df
 
@@ -89,8 +96,10 @@ def fetch_data() -> pd.DataFrame:
     else:
         df.index = df.index.tz_convert(CT_TZ)
 
+    # Lọc chỉ giữ nến trong khung giờ giao dịch chính thức
     df = df[df.index.map(is_zc_market_open)].copy()
 
+    # Wilder's ATR(14)
     prev_close = df["Close"].shift(1)
     tr = pd.concat([
         df["High"] - df["Low"],
@@ -99,8 +108,21 @@ def fetch_data() -> pd.DataFrame:
     ], axis=1).max(axis=1)
     df["ATR"] = tr.ewm(alpha=1 / ATR_PERIOD, adjust=False).mean()
 
-    df["DC_High"] = df["High"].shift(1).rolling(DONCHIAN_PERIOD).max()
-    df["DC_Low"] = df["Low"].shift(1).rolling(DONCHIAN_PERIOD).min()
+    # Bollinger Bands (20, 2.0)
+    df["SMA20"] = df["Close"].rolling(BB_PERIOD).mean()
+    std20 = df["Close"].rolling(BB_PERIOD).std()
+    df["BB_Upper"] = df["SMA20"] + BB_STD * std20
+    df["BB_Lower"] = df["SMA20"] - BB_STD * std20
+
+    # Wilder's RSI(14)
+    delta = df["Close"].diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / RSI_PERIOD, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / RSI_PERIOD, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    df["RSI14"] = (100 - (100 / (1 + rs))).fillna(100.0)
+
+    # EMA(200) xác định xu hướng chính
+    df["EMA200"] = df["Close"].ewm(span=EMA_PERIOD, adjust=False).mean()
 
     return df.dropna()
 
@@ -115,9 +137,9 @@ def calc_contracts(sl_distance_cents: float) -> tuple[int, float]:
 
 
 def run_once():
-    # Chế độ Test gửi tin nhắn Telegram (chạy được cả khi thị trường đóng cửa)
+    # Chế độ Test gửi tin nhắn Telegram (chạy được cả cuối tuần)
     if os.environ.get("TEST_MODE", "false").lower() == "true":
-        send_telegram("✅ <b>Test Mode:</b> Bot ZC (1H) kết nối Telegram thành công!")
+        send_telegram("✅ <b>Test Mode:</b> Bot ZC Trend Pullback (1H) kết nối Telegram thành công!")
         print("Đã gửi tin nhắn Test Mode.")
         return
 
@@ -127,8 +149,8 @@ def run_once():
         return
 
     df = fetch_data()
-    if len(df) < 3:
-        print("Không đủ dữ liệu từ yfinance.")
+    if len(df) < EMA_PERIOD + 5:
+        print("Không đủ dữ liệu từ yfinance để tính EMA(200).")
         return
 
     bar = df.iloc[-2]
@@ -144,18 +166,18 @@ def run_once():
     high_p = float(bar["High"])
     low_p = float(bar["Low"])
     atr = float(bar["ATR"])
-    dc_high = float(bar["DC_High"])
-    dc_low = float(bar["DC_Low"])
+    bb_upper = float(bar["BB_Upper"])
+    bb_lower = float(bar["BB_Lower"])
+    rsi14 = float(bar["RSI14"])
+    ema200 = float(bar["EMA200"])
 
     pos = state["position"]
 
-    # 1. KIỂM TRA LỆNH ĐANG MỞ (SL / TP / BREAKEVEN)
+    # 1. KIỂM TRA LỆNH ĐANG MỞ (SL CỐ ĐỊNH / TP ĐỘNG THEO DẢI BB ĐỐI DIỆN)
     if pos is not None:
         side = pos["side"]
         entry = pos["entry"]
         sl = pos["sl"]
-        tp = pos["tp"]
-        be_trigger = pos["be_trigger"]
         contracts = pos["contracts"]
 
         closed_reason = None
@@ -163,64 +185,44 @@ def run_once():
 
         if side == "LONG":
             if low_p <= sl:
-                closed_reason = "STOP LOSS (Hòa vốn)" if pos["be_hit"] else "STOP LOSS"
+                closed_reason = "STOP LOSS"
                 exit_price = sl
-            elif high_p >= tp:
-                closed_reason = "TAKE PROFIT"
-                exit_price = tp
-            elif not pos["be_hit"] and high_p >= be_trigger:
-                pos["sl"] = entry
-                pos["be_hit"] = True
-                send_telegram(
-                    f"🛡 <b>CẬP NHẬT BREAKEVEN | ZC (LONG)</b>\n"
-                    f"• Thời gian: {bar_time}\n"
-                    f"• Giá chạm mốc 1×ATR ({be_trigger:.2f})\n"
-                    f"• <b>Hành động:</b> Dời SL về <b>{entry:.2f}</b>"
-                )
-
+            elif high_p >= bb_upper:
+                closed_reason = "TAKE PROFIT (Chạm BB Trên)"
+                exit_price = round_tick(bb_upper)
         elif side == "SHORT":
             if high_p >= sl:
-                closed_reason = "STOP LOSS (Hòa vốn)" if pos["be_hit"] else "STOP LOSS"
+                closed_reason = "STOP LOSS"
                 exit_price = sl
-            elif low_p <= tp:
-                closed_reason = "TAKE PROFIT"
-                exit_price = tp
-            elif not pos["be_hit"] and low_p <= be_trigger:
-                pos["sl"] = entry
-                pos["be_hit"] = True
-                send_telegram(
-                    f"🛡 <b>CẬP NHẬT BREAKEVEN | ZC (SHORT)</b>\n"
-                    f"• Thời gian: {bar_time}\n"
-                    f"• Giá chạm mốc 1×ATR ({be_trigger:.2f})\n"
-                    f"• <b>Hành động:</b> Dời SL về <b>{entry:.2f}</b>"
-                )
+            elif low_p <= bb_lower:
+                closed_reason = "TAKE PROFIT (Chạm BB Dưới)"
+                exit_price = round_tick(bb_lower)
 
         if closed_reason:
             pnl_cents = (exit_price - entry) if side == "LONG" else (entry - exit_price)
             pnl_usd = pnl_cents * POINT_VALUE * contracts
-            icon = "✅" if pnl_usd > 0 else ("⚖️" if pnl_usd == 0 else "❌")
+            icon = "✅" if pnl_usd > 0 else "❌"
             send_telegram(
                 f"{icon} <b>ĐÓNG LỆNH ZC ({side}) - {closed_reason}</b>\n"
                 f"• Thời gian: {bar_time}\n"
-                f"• Entry: {entry:.2f} → Exit: {exit_price:.2f}\n"
+                f"• Entry: {entry:.2f} → Exit: <b>{exit_price:.2f}</b>\n"
                 f"• Khối lượng: {contracts} HĐ\n"
-                f"• P&L ước tính: <b>${pnl_usd:+,.2f}</b>"
+                f"• P&L ước tính (chưa phí): <b>${pnl_usd:+,.2f}</b>"
             )
             state["position"] = None
 
-    # 2. TÌM TÍN HIỆU MỚI
+    # 2. TÌM TÍN HIỆU MỚI (TREND PULLBACK: EMA200 + BB + RSI14)
     if state["position"] is None and bar_ts.time() != dtime(13, 0):
         signal = None
-        if close_p > dc_high:
+        if close_p > ema200 and close_p < bb_lower and rsi14 < RSI_LONG_MAX:
             signal = "LONG"
-        elif close_p < dc_low:
+        elif close_p < ema200 and close_p > bb_upper and rsi14 > RSI_SHORT_MIN:
             signal = "SHORT"
 
         if signal:
             entry = round_tick(close_p)
             sl = round_tick(entry - SL_MULT * atr) if signal == "LONG" else round_tick(entry + SL_MULT * atr)
-            tp = round_tick(entry + TP_MULT * atr) if signal == "LONG" else round_tick(entry - TP_MULT * atr)
-            be_trigger = round_tick(entry + BE_MULT * atr) if signal == "LONG" else round_tick(entry - BE_MULT * atr)
+            tp_ref = round_tick(bb_upper) if signal == "LONG" else round_tick(bb_lower)
 
             contracts, actual_risk = calc_contracts(abs(entry - sl))
 
@@ -228,35 +230,35 @@ def run_once():
                 send_telegram(
                     f"⚠️ <b>BỎ QUA TÍN HIỆU ZC ({signal})</b>\n"
                     f"• Thời gian: {bar_time}\n"
-                    f"• Giá đóng cửa: {entry:.2f} | ATR(14): {atr:.2f}\n"
+                    f"• Giá: {entry:.2f} | ATR(14): {atr:.2f}\n"
                     f"• Lý do: Rủi ro 1 HĐ (${abs(entry - sl)*POINT_VALUE:.0f}) vượt 1% vốn."
                 )
             else:
                 icon = "🟢" if signal == "LONG" else "🔴"
+                tp_label = "BB Trên" if signal == "LONG" else "BB Dưới"
                 send_telegram(
-                    f"{icon} <b>TÍN HIỆU MỚI: {signal} ZC (1H)</b>\n"
+                    f"{icon} <b>TÍN HIỆU MỚI: {signal} ZC (1H - Trend Pullback)</b>\n"
                     f"• Thời gian nến: {bar_time}\n"
                     f"• Entry: <b>{entry:.2f}</b>\n"
-                    f"• Stop Loss (2×ATR): <b>{sl:.2f}</b>\n"
-                    f"• Take Profit (3×ATR): <b>{tp:.2f}</b>\n"
-                    f"• Mốc Breakeven (1×ATR): <b>{be_trigger:.2f}</b>\n"
-                    f"• ATR(14): {atr:.2f} cent\n"
+                    f"• Stop Loss (2.5×ATR): <b>{sl:.2f}</b>\n"
+                    f"• Take Profit động ({tp_label} hiện tại): <b>{tp_ref:.2f}</b>\n"
+                    f"• Chỉ báo: EMA200={ema200:.2f} | RSI14={rsi14:.1f} | ATR={atr:.2f}\n"
                     f"• Khối lượng: <b>{contracts} hợp đồng</b> (Rủi ro: ${actual_risk:,.0f})"
                 )
                 state["position"] = {
                     "side": signal,
                     "entry": entry,
                     "sl": sl,
-                    "tp": tp,
-                    "be_trigger": be_trigger,
                     "contracts": contracts,
-                    "be_hit": False,
                     "entry_time": bar_time
                 }
 
     state["last_bar"] = bar_time
     save_state(state)
-    print(f"Xong nến {bar_time} | Close: {close_p:.2f} | ATR: {atr:.2f}")
+    print(
+        f"Xong nến {bar_time} | Close: {close_p:.2f} | EMA200: {ema200:.2f} | "
+        f"BB: [{bb_lower:.2f}, {bb_upper:.2f}] | RSI14: {rsi14:.1f}"
+    )
 
 
 if __name__ == "__main__":
