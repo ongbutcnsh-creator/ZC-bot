@@ -120,10 +120,6 @@ def run_once():
     if not is_zc_market_open(now_ct):
         print(f"[{now_ct.strftime('%Y-%m-%d %H:%M %Z')}] Đang trong giờ nghỉ phiên. Bỏ qua.")
         return
-    now_ct = datetime.now(CT_TZ)
-    if not is_zc_market_open(now_ct):
-        print(f"[{now_ct.strftime('%Y-%m-%d %H:%M %Z')}] Đang trong giờ nghỉ phiên. Bỏ qua.")
-        return
 
     df = fetch_data()
     if len(df) < 3:
